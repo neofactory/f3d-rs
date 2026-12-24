@@ -83,6 +83,17 @@ number of open sides and of sides that more than one triangle runs along in
 the same direction. Both are zero for a closed, consistently oriented mesh.
 A body made of sheets rather than a solid has open sides in its source.
 
+A closed mesh is not yet a mesh that keeps clear of itself. Each face's
+triangles lie within the chord tolerance of their own surface, and nothing
+keeps them from the triangles of another face. Where two faces of a body lie
+closer together than the tolerance, as the two sides of a thin wall do near
+the rim they meet at, the coarse triangles of one face can pass through the
+fine triangles of the other. `BodyMesh::crossings` returns each side of a
+triangle that goes through the inside of another triangle, with the place.
+Triangles that only touch are not counted. A test of inside and outside that
+trusts the nearest triangle alone can give a wrong answer at such a place, for
+points at any distance from it.
+
 Triangles are wound so that they run along the face's boundary in the
 boundary's own direction, which is counter-clockwise seen from outside the
 solid. The face `sense` flag is used only where the boundary passes through a

@@ -10,6 +10,8 @@
 //! inside a face is split only where its neighbour is split too. So a body comes
 //! out as a closed mesh when all its faces mesh and each of its edges joins two
 //! faces. [`BodyMesh::edge_counts`] counts the edges where the triangles do not close.
+//! A closed mesh can still pass through itself where two faces lie closer together
+//! than the chord tolerance; [`BodyMesh::crossings`] finds those places.
 //!
 //! Edge sampling, surface inversion and periodic-strip handling are adapted in
 //! part from ezf3d; see `THIRD-PARTY-NOTICES` and `LICENSE-MIT-ezf3d`.
@@ -165,6 +167,218 @@ impl BodyMesh {
                 .filter(|(a, b)| !sides.contains_key(&(*b, *a)))
                 .count(),
             repeated: sides.values().map(|count| count - 1).sum(),
+        }
+    }
+
+    /// The places where this body's mesh passes through itself: each side of a
+    /// triangle that goes through the inside of another triangle, once for each
+    /// such triangle. A mesh can be closed and still pass through itself where
+    /// two faces lie closer together than the chord tolerance: each face's
+    /// triangles keep to their own surface within the tolerance, and nothing
+    /// keeps them apart from the other face's.
+    ///
+    /// Triangles that only touch, at a side or a corner or flat on each other,
+    /// are not counted: an end of the side must be clear of the triangle's plane
+    /// and the meeting point clear of the triangle's sides.
+    pub fn crossings(&self) -> Vec<Crossing> {
+        self.crossings_among(|boxes, each| {
+            let mut order: Vec<usize> = (0..boxes.len()).collect();
+            Tree::new(boxes, &mut order).pairs(boxes, each);
+        })
+    }
+
+    /// The crossings of the pairs of triangles that `pairs` gives, each pair once.
+    fn crossings_among(
+        &self,
+        pairs: impl FnOnce(&[[Vec3; 2]], &mut dyn FnMut(usize, usize)),
+    ) -> Vec<Crossing> {
+        let corners =
+            |triangle: usize| self.triangles[triangle].map(|i| self.positions[i as usize]);
+        let boxes: Vec<[Vec3; 2]> = (0..self.triangles.len())
+            .map(|triangle| bounds(&corners(triangle)))
+            .collect();
+        let normals: Vec<Vec3> = (0..self.triangles.len())
+            .map(|triangle| {
+                let [a, b, c] = corners(triangle);
+                cross(sub(b, a), sub(c, a))
+            })
+            .collect();
+        // An end closer to a plane than this is on it. Positions are no finer.
+        let reach = self
+            .positions
+            .iter()
+            .flatten()
+            .fold(0., |reach: f64, v| reach.max(v.abs()));
+        let clear = reach * 1e-9;
+        // A triangle with no corner clear of the other's plane on one of its sides
+        // does not pass through it, and the other does not pass through it either.
+        let to_one_side = |triangle: usize, of: usize| {
+            let (normal, on) = (normals[of], self.positions[self.triangles[of][0] as usize]);
+            let off = corners(triangle).map(|p| dot(normal, sub(p, on)));
+            let clear = clear * norm(normal);
+            off.iter().all(|&d| d >= -clear) || off.iter().all(|&d| d <= clear)
+        };
+        let mut found = BTreeMap::<(usize, [u32; 2]), Vec3>::new();
+        pairs(&boxes, &mut |one, other| {
+            if to_one_side(one, other) || to_one_side(other, one) {
+                return;
+            }
+            for (sides, triangle) in [(one, other), (other, one)] {
+                let [a, b, c] = corners(triangle);
+                for corner in 0..3 {
+                    let side = [
+                        self.triangles[sides][corner],
+                        self.triangles[sides][(corner + 1) % 3],
+                    ];
+                    let side = [side[0].min(side[1]), side[0].max(side[1])];
+                    let [p, q] = side.map(|i| self.positions[i as usize]);
+                    if let Some(point) = pierces(p, q, a, b, c, clear) {
+                        found.insert((triangle, side), point);
+                    }
+                }
+            }
+        });
+        found
+            .into_iter()
+            .map(|((triangle, side), point)| Crossing {
+                side,
+                triangle,
+                point,
+            })
+            .collect()
+    }
+}
+
+/// A side of one triangle of a mesh that passes through another of its triangles.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Crossing {
+    /// The two vertices of the side, the lower index first.
+    pub side: [u32; 2],
+    /// The triangle it passes through, by its place in `triangles`.
+    pub triangle: usize,
+    /// Where it passes through.
+    pub point: Vec3,
+}
+
+fn bounds(points: &[Vec3]) -> [Vec3; 2] {
+    points.iter().fold(
+        [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]],
+        |[low, high], p| {
+            [
+                std::array::from_fn(|i| low[i].min(p[i])),
+                std::array::from_fn(|i| high[i].max(p[i])),
+            ]
+        },
+    )
+}
+fn apart(one: &[Vec3; 2], other: &[Vec3; 2]) -> bool {
+    (0..3).any(|i| one[0][i] > other[1][i] || other[0][i] > one[1][i])
+}
+
+/// Where the straight line from `p` to `q` passes through the inside of the
+/// triangle `a b c`: the two ends further than `clear` from the triangle's plane,
+/// one on each side, and the meeting point clear of the triangle's three sides.
+fn pierces(p: Vec3, q: Vec3, a: Vec3, b: Vec3, c: Vec3, clear: f64) -> Option<Vec3> {
+    let normal = cross(sub(b, a), sub(c, a));
+    let length = norm(normal);
+    let (from, to) = (dot(normal, sub(p, a)), dot(normal, sub(q, a)));
+    if from.min(to) >= -clear * length || from.max(to) <= clear * length {
+        return None;
+    }
+    let point = add(p, scale(sub(q, p), from / (from - to)));
+    // The share of the triangle's area that the point makes with each side.
+    let share = |u: Vec3, v: Vec3| dot(cross(sub(v, u), sub(point, u)), normal) / (length * length);
+    (share(a, b) > 1e-9 && share(b, c) > 1e-9 && share(c, a) > 1e-9).then_some(point)
+}
+
+/// Boxes in a tree of boxes, halved by the middle box along the longest way,
+/// to find the pairs of boxes that are not apart.
+struct Tree {
+    /// For each node its box, and the boxes it holds as a range of the order.
+    nodes: Vec<([Vec3; 2], std::ops::Range<usize>)>,
+    order: Vec<usize>,
+}
+impl Tree {
+    /// A node with more boxes than this is halved. Node `n`'s halves are `2n + 1` and `2n + 2`.
+    const LEAF: usize = 4;
+    fn new(boxes: &[[Vec3; 2]], order: &mut [usize]) -> Self {
+        let mut tree = Self {
+            nodes: Vec::new(),
+            order: Vec::new(),
+        };
+        tree.build(boxes, order, 0, 0);
+        tree.order = order.to_vec();
+        tree
+    }
+    fn build(&mut self, boxes: &[[Vec3; 2]], order: &mut [usize], node: usize, start: usize) {
+        let around = order.iter().fold(
+            [[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]],
+            |[low, high], &i| {
+                [
+                    std::array::from_fn(|k| low[k].min(boxes[i][0][k])),
+                    std::array::from_fn(|k| high[k].max(boxes[i][1][k])),
+                ]
+            },
+        );
+        if self.nodes.len() <= node {
+            self.nodes.resize(node + 1, ([[0.; 3]; 2], 0..0));
+        }
+        self.nodes[node] = (around, start..start + order.len());
+        if order.len() > Self::LEAF {
+            let axis = (0..3)
+                .max_by(|&i, &j| {
+                    (around[1][i] - around[0][i]).total_cmp(&(around[1][j] - around[0][j]))
+                })
+                .unwrap_or(0);
+            let middle = order.len() / 2;
+            order.select_nth_unstable_by(middle, |&i, &j| {
+                (boxes[i][0][axis] + boxes[i][1][axis])
+                    .total_cmp(&(boxes[j][0][axis] + boxes[j][1][axis]))
+            });
+            let (low, high) = order.split_at_mut(middle);
+            self.build(boxes, low, 2 * node + 1, start);
+            self.build(boxes, high, 2 * node + 2, start + middle);
+        }
+    }
+    fn is_leaf(&self, node: usize) -> bool {
+        self.nodes[node].1.len() <= Self::LEAF
+    }
+    /// Every pair of boxes that are not apart, once.
+    fn pairs(&self, boxes: &[[Vec3; 2]], each: &mut dyn FnMut(usize, usize)) {
+        if self.order.is_empty() {
+            return;
+        }
+        let mut pending = vec![(0, 0)];
+        while let Some((one, other)) = pending.pop() {
+            if apart(&self.nodes[one].0, &self.nodes[other].0) {
+                continue;
+            }
+            match (self.is_leaf(one), self.is_leaf(other)) {
+                (true, true) => {
+                    for i in self.nodes[one].1.clone() {
+                        for j in self.nodes[other].1.clone() {
+                            let (a, b) = (self.order[i], self.order[j]);
+                            if (one != other || i < j) && !apart(&boxes[a], &boxes[b]) {
+                                each(a, b);
+                            }
+                        }
+                    }
+                }
+                _ if one == other => {
+                    pending.extend([
+                        (2 * one + 1, 2 * one + 1),
+                        (2 * one + 1, 2 * one + 2),
+                        (2 * one + 2, 2 * one + 2),
+                    ]);
+                }
+                // Halve the node that holds more.
+                (false, other_is_leaf)
+                    if other_is_leaf || self.nodes[one].1.len() >= self.nodes[other].1.len() =>
+                {
+                    pending.extend([(2 * one + 1, other), (2 * one + 2, other)]);
+                }
+                _ => pending.extend([(one, 2 * other + 1), (one, 2 * other + 2)]),
+            }
         }
     }
 }
@@ -2373,6 +2587,7 @@ mod tests {
         let bodies = report.split_by_body().unwrap();
         assert_eq!(bodies.len(), 1);
         assert_eq!(bodies[0].edge_counts(), EdgeCounts::default());
+        assert_eq!(bodies[0].crossings(), []);
         bodies[0]
             .triangles
             .iter()
@@ -2642,6 +2857,122 @@ mod tests {
                 repeated: 0
             }
         );
+    }
+
+    #[test]
+    fn crossings_find_the_sides_that_pass_through_a_triangle() {
+        // A pyramid, and a thin spike that comes up through its floor to end inside it.
+        let mut solid = BodyMesh {
+            positions: vec![
+                [0.; 3],
+                [4., 0., 0.],
+                [0., 4., 0.],
+                [0., 0., 4.],
+                [0.9, 1., -1.],
+                [1.1, 0.9, -1.],
+                [1., 1.1, -1.],
+                [1., 1., 1.],
+            ],
+            triangles: vec![
+                [0, 2, 1],
+                [0, 1, 3],
+                [1, 2, 3],
+                [0, 3, 2],
+                [4, 6, 5],
+                [4, 5, 7],
+                [5, 6, 7],
+                [4, 7, 6],
+            ],
+            ..Default::default()
+        };
+        assert!(solid.edge_counts().closed());
+        // The spike's three long sides go through the floor, half way up each.
+        assert_eq!(
+            solid.crossings(),
+            [
+                Crossing {
+                    side: [4, 7],
+                    triangle: 0,
+                    point: [0.95, 1., 0.]
+                },
+                Crossing {
+                    side: [5, 7],
+                    triangle: 0,
+                    point: [1.05, 0.95, 0.]
+                },
+                Crossing {
+                    side: [6, 7],
+                    triangle: 0,
+                    point: [1., 1.05, 0.]
+                },
+            ]
+        );
+        // With its point on the floor the spike only touches; lower, it is apart.
+        for height in [0., -0.5] {
+            solid.positions[7][2] = height;
+            assert_eq!(solid.crossings(), []);
+        }
+        // Flat on the floor from below, a triangle of the spike lies in the floor's plane.
+        for corner in 4..7 {
+            solid.positions[corner][2] = 0.;
+        }
+        assert_eq!(solid.crossings(), []);
+    }
+
+    /// The tree leaves out no pair of triangles: two balls that pass through each
+    /// other have the crossings that a test of every side with every triangle finds.
+    #[test]
+    fn crossings_are_those_of_every_side_with_every_triangle() {
+        let mut solid = BodyMesh::default();
+        for (centre, radius) in [
+            ([0., 0., 0.], 3.),
+            ([2.5, 1.5, 1.], 2.5),
+            ([20., 0., 0.], 1.),
+        ] {
+            let (rings, around) = (17, 23);
+            let first = solid.positions.len() as u32;
+            solid.positions.push(add(centre, [0., 0., radius]));
+            for ring in 1..rings {
+                let down = PI * ring as f64 / rings as f64;
+                for step in 0..around {
+                    let turn = TAU * step as f64 / around as f64;
+                    let out = [down.sin() * turn.cos(), down.sin() * turn.sin(), down.cos()];
+                    solid.positions.push(add(centre, scale(out, radius)));
+                }
+            }
+            solid.positions.push(add(centre, [0., 0., -radius]));
+            let at = |ring: u32, step: u32| first + 1 + (ring - 1) * around + step % around;
+            let last = solid.positions.len() as u32 - 1;
+            for step in 0..around {
+                solid.triangles.push([first, at(1, step), at(1, step + 1)]);
+                for ring in 1..rings - 1 {
+                    solid.triangles.push([
+                        at(ring, step),
+                        at(ring + 1, step),
+                        at(ring + 1, step + 1),
+                    ]);
+                    solid.triangles.push([
+                        at(ring, step),
+                        at(ring + 1, step + 1),
+                        at(ring, step + 1),
+                    ]);
+                }
+                solid
+                    .triangles
+                    .push([last, at(rings - 1, step + 1), at(rings - 1, step)]);
+            }
+        }
+        assert!(solid.edge_counts().closed());
+        let every = solid.crossings_among(|boxes, each| {
+            for one in 0..boxes.len() {
+                for other in one + 1..boxes.len() {
+                    each(one, other);
+                }
+            }
+        });
+        let found = solid.crossings();
+        assert!(found.len() > 100, "{}", found.len());
+        assert_eq!(found, every);
     }
 
     #[test]

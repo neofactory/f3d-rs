@@ -74,8 +74,12 @@ At the default 0.01 cm chord tolerance, all 3,060 source faces mesh without
 skipped-face diagnostics, and each of the 58 bodies has a closed mesh with
 positive volume (`BodyMesh::edge_counts` reports no open or repeated sides). This
 supersedes the historical mesh coverage above. It checks face coverage and mesh
-closure; it is not a manufacturing certification, and triangles are not checked
-for intersection. The source is downloaded separately and is not included in Git.
+closure; it is not a manufacturing certification. Two of the 58 meshes pass
+through themselves (`BodyMesh::crossings`, counted on the meshes as written to
+STL in millimetres: 1,511 places on the coolant block of the head, a body of
+20,284 triangles, and 7 on a hose fitting of 1,594), where two faces lie closer
+together than the chord tolerance. The source is downloaded separately and is
+not included in Git.
 
 ```sh
 F3D_BROTHER_MODEL=/path/to/brother.f3d cargo test --release --test autodesk -- --ignored

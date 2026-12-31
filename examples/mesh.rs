@@ -12,8 +12,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 *reasons.entry(&issue.reason).or_default() += 1;
             }
             let bodies = report.split_by_body()?;
+            let crossings: Vec<_> = bodies.iter().map(|body| body.crossings().len()).collect();
             eprintln!(
-                "{}: {} triangles; {} faces meshed, {} skipped; {} of {} bodies closed; {:?}",
+                "{}: {} triangles; {} faces meshed, {} skipped; {} of {} bodies closed; {} pass through themselves, at {} places; {:?}",
                 brep.path,
                 report.triangles.len(),
                 report.faces_meshed,
@@ -23,6 +24,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .filter(|body| body.edge_counts().closed())
                     .count(),
                 bodies.len(),
+                crossings.iter().filter(|&&count| count > 0).count(),
+                crossings.iter().sum::<usize>(),
                 reasons
             );
             if args.iter().any(|arg| arg == "--json") {

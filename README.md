@@ -161,7 +161,9 @@ are skipped with reasons, so applications should show coverage alongside the
 result. Faces that meet at an edge share the vertices along it, so the mesh of
 a solid body is closed when none of its faces is skipped. `BodyMesh::edge_counts`
 counts the triangle sides that do not close; use it before treating a mesh as
-a solid. Inspect `Document::issues` for metadata limitations and mesh issues for
+a solid. A closed mesh can still pass through itself where two faces lie closer
+together than the chord tolerance, as at a thin wall; `BodyMesh::crossings` gives
+the places. Inspect `Document::issues` for metadata limitations and mesh issues for
 missing faces. Typed errors distinguish unsupported geometry from malformed
 geometry. [Reading notes](docs/reading-notes.md) explain transforms, units,
 error categories, and mesh limitations in more detail.

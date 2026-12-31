@@ -2913,8 +2913,8 @@ mod tests {
             assert_eq!(solid.crossings(), []);
         }
         // Flat on the floor from below, a triangle of the spike lies in the floor's plane.
-        for corner in 4..7 {
-            solid.positions[corner][2] = 0.;
+        for position in &mut solid.positions[4..7] {
+            position[2] = 0.;
         }
         assert_eq!(solid.crossings(), []);
     }
